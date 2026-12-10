@@ -140,12 +140,15 @@ def check_portfolio_risk_guards(strat=None):
                 )
                 return False, kill_switch_reason
 
-        # Check 3: Max Concurrent Active Strategies cap (P2-4)
-        if strat is not None and MAX_ACTIVE_STRATEGIES > 0:
+        # Check 3: Max Concurrent Active Strategies cap (P2-4) - Real trades only
+        if strat is not None and strat.get("trade_type", "Real") == "Real" and MAX_ACTIVE_STRATEGIES > 0:
             with deployment_lock:
-                current_active_count = len(active_deployments)
+                current_active_count = sum(
+                    1 for dep in active_deployments.values()
+                    if dep.get("strategy", {}).get("trade_type", "Real") == "Real"
+                )
             if current_active_count >= MAX_ACTIVE_STRATEGIES:
-                msg = f"Max concurrent active strategies ({MAX_ACTIVE_STRATEGIES}) reached (Current: {current_active_count})"
+                msg = f"Max concurrent active Real strategies ({MAX_ACTIVE_STRATEGIES}) reached (Current: {current_active_count})"
                 add_app_log(
                     f"⚠️ RISK GUARD: Entry blocked for '{strat.get('name')}': {msg}",
                     event_type="RISK_MAX_STRATEGIES_BLOCKED",
@@ -1262,9 +1265,20 @@ def preload_scrip_masters(client):
             res = client.search_scrip(exchange_segment='nse_fo', symbol='NIFTY')
             if isinstance(res, list) and len(res) > 0:
                 cached_nifty_options = [
-                    x for x in res 
+                    {
+                        'pSymbol': x.get('pSymbol'),
+                        'pTrdSymbol': x.get('pTrdSymbol'),
+                        'pExpiryDate': x.get('pExpiryDate'),
+                        'dStrikePrice;': x.get('dStrikePrice;'),
+                        'pOptionType': x.get('pOptionType'),
+                        'lLotSize': x.get('lLotSize'),
+                    }
+                    for x in res
                     if x.get('pSymbolName') == 'NIFTY' and x.get('pOptionType') in ['CE', 'PE']
                 ]
+                del res
+                import gc
+                gc.collect()
                 if len(cached_nifty_options) > 0:
                     add_app_log(f"Loaded {len(cached_nifty_options)} Nifty options from scrip master.")
                     break
