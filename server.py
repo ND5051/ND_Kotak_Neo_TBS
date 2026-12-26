@@ -1279,7 +1279,7 @@ def preload_scrip_masters(client):
                     {
                         'pSymbol': x.get('pSymbol'),
                         'pTrdSymbol': x.get('pTrdSymbol'),
-                        'pExpiryDate': x.get('pExpiryDate'),
+                        'pExpiryDate': (x.get('readableExpiryDate') or '').strip() or x.get('pExpiryDate'),
                         'dStrikePrice;': x.get('dStrikePrice;'),
                         'pOptionType': x.get('pOptionType'),
                         'lLotSize': x.get('lLotSize'),
