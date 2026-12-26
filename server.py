@@ -775,6 +775,23 @@ def fetch_real_time_ltp(exchange, token):
         add_app_log(f"Error fetching quotes for {token} ({exchange}): {e}")
     return None
 
+def parse_expiry_date(exp_str):
+    """
+    Parses Kotak Neo scrip-master pExpiryDate values across SDK versions:
+    - <= 3.0.13: '25JAN2027' (%d%b%Y)
+    - >= 3.0.15: '25-JAN-2027' (%d-%b-%Y, from readableExpiryDate)
+    Returns a datetime.date or None if unparseable.
+    """
+    if not exp_str:
+        return None
+    s = str(exp_str).strip()
+    for fmt in ("%d%b%Y", "%d-%b-%Y"):
+        try:
+            return datetime.strptime(s, fmt).date()
+        except ValueError:
+            continue
+    return None
+
 def resolve_dynamic_expiry(expiry_str):
     """
     Resolves dynamic expiry aliases (CURRENT_WEEK, NEXT_WEEK, etc.)
@@ -788,12 +805,9 @@ def resolve_dynamic_expiry(expiry_str):
     expiry_set = set(x.get('pExpiryDate') for x in cached_nifty_options if x.get('pExpiryDate'))
     active_expiries = []
     for exp in expiry_set:
-        try:
-            exp_date = datetime.strptime(exp, "%d%b%Y").date()
-            if exp_date >= today_ist:
-                active_expiries.append((exp_date, exp))
-        except Exception:
-            continue
+        exp_date = parse_expiry_date(exp)
+        if exp_date is not None and exp_date >= today_ist:
+            active_expiries.append((exp_date, exp))
 
     if not active_expiries:
         return expiry_str
@@ -838,13 +852,10 @@ def resolve_dynamic_expiry(expiry_str):
 
     # If the user saved a specific date, check if it's still valid (>= today).
     # If it is in the past, roll it forward to current week!
-    try:
-        configured_date = datetime.strptime(expiry_str, "%d%b%Y").date()
-        if configured_date < today_ist:
-            add_app_log(f"Configured expiry {expiry_str} has passed. Auto-rolling to active current expiry {active_expiries[0][1]}.")
-            return active_expiries[0][1]
-    except Exception:
-        pass
+    configured_date = parse_expiry_date(expiry_str)
+    if configured_date is not None and configured_date < today_ist:
+        add_app_log(f"Configured expiry {expiry_str} has passed. Auto-rolling to active current expiry {active_expiries[0][1]}.")
+        return active_expiries[0][1]
 
     return expiry_str
 
@@ -2874,27 +2885,19 @@ def get_option_expiries():
         expiry_set = set(x.get('pExpiryDate') for x in cached_nifty_options if x.get('pExpiryDate'))
         
         # Filter for active and future expiries only (>= today)
-        active_expiries = []
+        active_pairs = []
         for exp in expiry_set:
-            try:
-                exp_date = datetime.strptime(exp, "%d%b%Y").date()
-                if exp_date >= today_ist:
-                    active_expiries.append(exp)
-            except Exception:
-                active_expiries.append(exp)
+            exp_date = parse_expiry_date(exp)
+            if exp_date is not None and exp_date >= today_ist:
+                active_pairs.append((exp_date, exp))
 
-        sorted_expiries = sorted(
-            active_expiries, 
-            key=lambda d: datetime.strptime(d, "%d%b%Y")
-        )
+        active_pairs.sort(key=lambda x: x[0])
+        sorted_expiries = [exp for _, exp in active_pairs]
 
         # Helper to format display date (e.g. 13-Oct-26)
         def fmt_display(exp_str):
-            try:
-                dt = datetime.strptime(exp_str, "%d%b%Y")
-                return dt.strftime("%d-%b-%y")
-            except Exception:
-                return exp_str
+            dt = parse_expiry_date(exp_str)
+            return dt.strftime("%d-%b-%y") if dt is not None else exp_str
 
         # 1. Build weekly expiries list (up to 5 weeks)
         weekly_defs = [
@@ -2920,15 +2923,14 @@ def get_option_expiries():
         months_seen = []
         month_groups = {}
         for exp in sorted_expiries:
-            try:
-                d = datetime.strptime(exp, "%d%b%Y").date()
-                ym = (d.year, d.month)
-                if ym not in month_groups:
-                    months_seen.append(ym)
-                    month_groups[ym] = []
-                month_groups[ym].append(exp)
-            except Exception:
-                pass
+            d = parse_expiry_date(exp)
+            if d is None:
+                continue
+            ym = (d.year, d.month)
+            if ym not in month_groups:
+                months_seen.append(ym)
+                month_groups[ym] = []
+            month_groups[ym].append(exp)
 
         monthly_exp_dates = [month_groups[ym][-1] for ym in months_seen if month_groups[ym]]
         monthly_defs = [
