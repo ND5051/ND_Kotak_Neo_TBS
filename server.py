@@ -99,22 +99,28 @@ MAX_DAILY_LOSS_RUPEES = float(os.environ.get("MAX_DAILY_LOSS_RUPEES", 5000.0))  
 MAX_ACTIVE_STRATEGIES = int(os.environ.get("MAX_ACTIVE_STRATEGIES", 3))         # Max concurrent active strats
 kill_switch_triggered = False
 kill_switch_reason = ""
+current_trading_date = None
 risk_lock = threading.Lock()
 
 def calculate_daily_realized_pnl():
     """
-    Computes total realized PnL across all closed positions today.
+    Computes total realized PnL across all closed Real positions today.
+    Excludes Paper strategies so simulated losses never trip the live Kill Switch.
     """
+    with strategy_lock:
+        strat_modes = {s.get("id"): s.get("trade_type", "Real") for s in strategies_cache}
     total_realized = 0.0
     with position_lock:
         for pos in positions:
             if pos.get("qty") == 0:
-                total_realized += float(pos.get("pnl", 0.0))
+                mode = pos.get("mode") or strat_modes.get(pos.get("strategy_id"), "Real")
+                if mode == "Real":
+                    total_realized += float(pos.get("pnl", 0.0))
     return round(total_realized, 2)
 
 def check_portfolio_risk_guards(strat=None):
     """
-    Evaluates account-level portfolio risk rules:
+    Evaluates account-level portfolio risk rules for Real strategies only:
     1. P2-1: Daily Loss Kill Switch.
     2. P2-4: Max Concurrent Active Strategies cap.
     
@@ -122,6 +128,10 @@ def check_portfolio_risk_guards(strat=None):
         (bool, str): (allowed, rejection_reason)
     """
     global kill_switch_triggered, kill_switch_reason
+    # Exclude Paper strategies from portfolio risk guards
+    if strat is not None and strat.get("trade_type", "Real") != "Real":
+        return True, ""
+
     with risk_lock:
         # Check 1: Has Kill Switch already been triggered today?
         if kill_switch_triggered:
@@ -517,13 +527,14 @@ def load_tbs_state_from_disk():
     """
     Loads saved deployment state from disk on startup if it belongs to today.
     """
-    global active_deployments, positions, orders_log
+    global active_deployments, positions, orders_log, current_trading_date
+    today_str = get_now_ist().strftime("%Y-%m-%d")
+    current_trading_date = today_str
     if not os.path.exists(state_file):
         return
     try:
         with open(state_file, "r", encoding="utf-8") as f:
             data = json.load(f)
-        today_str = get_now_ist().strftime("%Y-%m-%d")
         if data.get("date") == today_str:
             with deployment_lock, position_lock, orders_lock:
                 active_deployments = data.get("active_deployments", {})
@@ -534,6 +545,40 @@ def load_tbs_state_from_disk():
             add_app_log(f"Notice: Previous state file belongs to date {data.get('date')}, starting fresh for today {today_str}.")
     except Exception as e:
         add_app_log(f"Error loading tbs_state.json: {e}")
+
+def perform_daily_state_reset(new_date_str):
+    """
+    Resets in-memory intraday trading state when the IST calendar date rolls over.
+    Ensures 24x7 systemd operation never carries stale PnL, orders, or Kill Switch state into a new day.
+    """
+    global current_trading_date, positions, orders_log, planned_positions, warmup_stages
+    global kill_switch_triggered, kill_switch_reason
+    old_date = current_trading_date
+    with deployment_lock, position_lock, orders_lock:
+        open_dep_count = len(active_deployments)
+        if open_dep_count == 0:
+            positions = []
+            orders_log = []
+    with planned_positions_lock:
+        planned_positions = []
+        warmup_stages = {}
+    with risk_lock:
+        kill_switch_triggered = False
+        kill_switch_reason = ""
+    current_trading_date = new_date_str
+    if open_dep_count == 0:
+        save_tbs_state_to_disk()
+        import gc
+        gc.collect()
+        add_app_log(
+            f"🌅 New trading day detected ({old_date} → {new_date_str}). Cleared previous day's positions, orders, and Kill Switch state.",
+            event_type="DAILY_STATE_RESET",
+            event_data={"previous_date": old_date, "new_date": new_date_str}
+        )
+    else:
+        add_app_log(
+            f"⚠️ New trading day detected ({old_date} → {new_date_str}), but {open_dep_count} active deployment(s) exist; Kill Switch reset, active positions preserved."
+        )
 
 def save_session_tokens_to_disk(client, ucc, client_name, token=None, sid=None):
     """
@@ -1413,18 +1458,25 @@ async def websocket_manager():
 
 # Background scheduler to monitor and execute strategies
 def run_strategy_scheduler():
+    global current_trading_date
     add_app_log("Background strategy scheduler thread started.")
     while True:
         try:
             time.sleep(1) # Monitor every 1 second
-            if client_instance is None:
-                continue
-                
             now_dt = get_now_ist()
             now_str = now_dt.strftime("%H:%M")
             now_secs = now_dt.strftime("%H:%M:%S")
             now_time = now_dt.time()
             today_date_str = now_dt.strftime("%Y-%m-%d")
+
+            # Midnight / new-day rollover reset for 24x7 systemd operation
+            if current_trading_date is None:
+                current_trading_date = today_date_str
+            elif today_date_str != current_trading_date:
+                perform_daily_state_reset(today_date_str)
+
+            if client_instance is None:
+                continue
 
             # Standard NSE market window: 09:15 to 15:30 IST
             market_open_time = datetime.strptime("09:15", "%H:%M").time()
